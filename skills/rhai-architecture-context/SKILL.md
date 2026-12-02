@@ -43,8 +43,14 @@ that the resolver cites as evidence. Nothing else justifies an assignment.
 python3 skills/rhai-architecture-context/scripts/load.py --out <dir>
 ```
 
-Pins the declared `ref` to a commit, snapshots the declared paths from
-git objects (never a working tree), hashes every file, and writes
-`<dir>/manifest.json`. Loading is deterministic — no model. The loading
-rules are the repository-resolution skill's; this skill carries only the
-declaration and the description.
+The declared `ref` is `main`: each load resolves whatever `main` points
+at **right then**, so every run gets the latest content of the pinned
+version folder — upstream fixes are picked up with no one intervening.
+The resolved commit is recorded in the manifest, so each run's evidence
+is attributable to exactly what it read.
+
+The loader snapshots the declared paths from git objects (never a
+working tree), hashes every file, and writes `<dir>/manifest.json`.
+Loading is deterministic — no model. The loading rules are the
+repository-resolution skill's; this skill carries only the declaration
+and the description.
