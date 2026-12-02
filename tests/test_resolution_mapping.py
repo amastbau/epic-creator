@@ -28,9 +28,10 @@ class TestShippedMapping:
 
     def test_is_declared_as_mapping_source(self):
         config = yaml.safe_load((ROOT / "config" / "resolver.yaml").read_text())
-        declarations = sources._resolved_declarations(config)
-        [mapping] = [d for d in declarations if d["role"] == "mapping"]
-        assert mapping["skill"] == "rhai-component-mapping"
+        [ref] = [s for s in config["sources"] if s.get("skill") ==
+                 "rhai-component-mapping"]
+        mapping = sources.read_skill_declaration(
+            ROOT / "skills" / ref["skill"] / "SKILL.md")
         assert mapping["url"] == "self" and mapping["ref"] == "HEAD"
         assert mapping["paths"] == ["config/rhai/component-repositories.yaml"]
 

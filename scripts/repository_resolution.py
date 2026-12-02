@@ -75,6 +75,46 @@ def marker_path(strat_id):
     return f"{RESOLUTION_DIR}/{strat_id}-resolve-complete"
 
 
+def expanded_config_path(config=CONFIG_PATH):
+    """Resolve `skill:` source references to inline declarations.
+
+    Consumer concern: the resolver skill is generic and knows nothing
+    about skills. A source skill's SKILL.md frontmatter carries its
+    declaration; this expands the config into plain declarations the
+    resolver validates and loads. The expanded file is rewritten on
+    every call, so a declaration changed inside a source skill changes
+    the digest and triggers a reload. Returns the original path when
+    the config declares no skill references.
+    """
+    import yaml
+    from sources import read_skill_declaration
+    try:
+        cfg = yaml.safe_load(Path(config).read_text())
+    except OSError as e:
+        raise SourceConfigError(f"cannot read {config}: {e.strerror}") from e
+    except yaml.YAMLError as e:
+        raise SourceConfigError(f"{config} is not valid YAML: {e}") from e
+    declared = cfg.get("sources") or []
+    if not any("skill" in s for s in declared):
+        return str(config)
+    expanded = []
+    for entry in declared:
+        if "skill" not in entry:
+            expanded.append(entry)
+            continue
+        skill_md = ROOT / "skills" / entry["skill"] / "SKILL.md"
+        decl = read_skill_declaration(skill_md)
+        decl["declared_by"] = entry["skill"]
+        expanded.append(decl)
+    cfg["sources"] = expanded
+    out = Path(SOURCES_DIR)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    expanded_path = out.parent / "config.expanded.yaml"
+    with open(expanded_path, "w") as f:
+        yaml.safe_dump(cfg, f, sort_keys=False)
+    return str(expanded_path)
+
+
 def load_sources(config=CONFIG_PATH, out=SOURCES_DIR):
     """Validate the resolver config and snapshot every declared source.
 
@@ -83,7 +123,7 @@ def load_sources(config=CONFIG_PATH, out=SOURCES_DIR):
     import sources
     if os.path.exists(out):
         shutil.rmtree(out)
-    sources.load(config, out, repo_root=str(ROOT))
+    sources.load(expanded_config_path(config), out, repo_root=str(ROOT))
     return f"{out}/manifest.json"
 
 
@@ -92,20 +132,22 @@ def ensure_sources(config=CONFIG_PATH, out=SOURCES_DIR):
 
     The fullsend pre-script loads sources on the host (the sandbox has no
     GitHub access). A manifest is reused only when it was produced from the
-    current configuration file, every snapshot directory is present, and no
-    `self` source has been left behind by a later commit (a `self` source
-    tracks this repository's HEAD, which can advance between runs in the
-    same workspace).
+    current configuration — with source-skill references expanded, so a
+    declaration changed inside a skill also triggers a reload — every
+    snapshot directory is present, and no `self` source has been left
+    behind by a later commit (a `self` source tracks this repository's
+    HEAD, which can advance between runs in the same workspace).
     """
     import hashlib
     from sources import read_manifest
+    expanded = expanded_config_path(config)
     manifest_path = f"{out}/manifest.json"
     if os.path.exists(manifest_path):
         manifest, root = read_manifest(manifest_path)
         try:
-            digest = hashlib.sha256(Path(config).read_bytes()).hexdigest()
+            digest = hashlib.sha256(Path(expanded).read_bytes()).hexdigest()
         except OSError as e:
-            raise SourceConfigError(f"cannot read {config}: {e.strerror}") from e
+            raise SourceConfigError(f"cannot read {expanded}: {e.strerror}") from e
         if manifest.get("config_digest") == digest and all(
                 (Path(root) / s["snapshot"]).is_dir() for s in manifest["sources"]) \
                 and _self_sources_are_current(manifest):

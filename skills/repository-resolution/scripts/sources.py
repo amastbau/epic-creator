@@ -61,7 +61,7 @@ class SourceFetchError(SourceError):
 
 # --- configuration -----------------------------------------------------------
 
-def read_config(config_path, schema_path=None, skills_root=None):
+def read_config(config_path, schema_path=None):
     """Read and validate the configuration. Returns (config, raw_bytes)."""
     config_path = Path(config_path)
     try:
@@ -72,8 +72,7 @@ def read_config(config_path, schema_path=None, skills_root=None):
         config = yaml.safe_load(raw)
     except yaml.YAMLError as e:
         raise SourceConfigError(f"{config_path} is not valid YAML: {e}") from e
-    validate_config(config, schema_path or _default_schema(config_path),
-                    skills_root)
+    validate_config(config, schema_path or _default_schema(config_path))
     return config, raw
 
 
@@ -94,7 +93,7 @@ def _default_schema(config_path):
         "resolver.schema.json"
 
 
-def validate_config(config, schema_path, skills_root=None):
+def validate_config(config, schema_path):
     try:
         import jsonschema
     except ImportError as e:
@@ -113,17 +112,14 @@ def validate_config(config, schema_path, skills_root=None):
             for e in errors)
         raise SourceConfigError(f"resolver configuration is invalid: {details}")
 
-    # Rules a JSON Schema cannot express, run against the resolved
-    # declarations — a source may be declared inline or by source skill.
-    declarations = _resolved_declarations(config, skills_root)
-
-    ids = [s["id"] for s in declarations]
+    # Rules a JSON Schema cannot express.
+    ids = [s["id"] for s in config["sources"]]
     duplicates = sorted({i for i in ids if ids.count(i) > 1})
     if duplicates:
         raise SourceConfigError(f"duplicate source ids: {', '.join(duplicates)}")
 
     for role, (low, high) in ROLE_LIMITS.items():
-        count = sum(1 for s in declarations if s["role"] == role)
+        count = sum(1 for s in config["sources"] if s["role"] == role)
         if not low <= count <= high:
             expected = str(low) if low == high else f"{low} to {high}"
             raise SourceConfigError(
@@ -134,7 +130,7 @@ def validate_config(config, schema_path, skills_root=None):
         raise SourceConfigError(
             f"repository_data.source '{data_source}' is not a declared source")
 
-    for source in declarations:
+    for source in config["sources"]:
         check_url(source["url"])
         if source["url"] == SELF and source["ref"] != SELF_REF:
             raise SourceConfigError(
@@ -282,60 +278,6 @@ def content_hash(digests):
 
 # --- load --------------------------------------------------------------------
 
-def _default_skills_root():
-    # skills/repository-resolution/scripts/sources.py -> skills/
-    return Path(__file__).resolve().parents[2]
-
-
-def _read_skill_declaration(skill_name, skills_root):
-    """The `source` declaration from a source skill's SKILL.md frontmatter.
-
-    A source skill packages the contract for one source: the declaration
-    (frontmatter) plus the description of how to read it (prose). The
-    loading rules stay here — one implementation, same rules for every
-    source, however declared.
-    """
-    skill_md = Path(skills_root) / skill_name / "SKILL.md"
-    try:
-        text = skill_md.read_text()
-    except OSError as e:
-        raise SourceConfigError(
-            f"source skill '{skill_name}' not found: {skill_md}: "
-            f"{e.strerror}") from e
-    match = re.match(r"^---\n(.*?)\n---\n", text, re.S)
-    if not match:
-        raise SourceConfigError(f"{skill_md} has no frontmatter")
-    try:
-        front = yaml.safe_load(match.group(1))
-    except yaml.YAMLError as e:
-        raise SourceConfigError(f"{skill_md} has invalid frontmatter: {e}") from e
-    decl = front.get("source") if isinstance(front, dict) else None
-    if not isinstance(decl, dict):
-        raise SourceConfigError(f"{skill_md} declares no 'source' block")
-    missing = {"id", "url", "ref", "paths", "role"} - decl.keys()
-    if missing:
-        raise SourceConfigError(
-            f"{skill_md} source declaration is missing: {', '.join(sorted(missing))}")
-    decl = {**decl, "skill": skill_name}
-    check_url(decl["url"])
-    if decl["url"] == SELF and decl["ref"] != SELF_REF:
-        raise SourceConfigError(
-            f"source skill '{skill_name}': a 'self' source is pinned to "
-            f"{SELF_REF}, got ref '{decl['ref']}'")
-    for path in decl["paths"]:
-        canonical_path(path)
-    return decl
-
-
-def _resolved_declarations(config, skills_root=None):
-    """The config's source declarations, with skill references resolved."""
-    skills_root = skills_root or _default_skills_root()
-    return [
-        _read_skill_declaration(s["skill"], skills_root) if "skill" in s else s
-        for s in config["sources"]
-    ]
-
-
 def load_source(source, out_dir, repo_root=".", fetcher=fetch_remote):
     """Pin and snapshot one declared source. Returns its manifest entry."""
     paths = [canonical_path(p) for p in source["paths"]]
@@ -387,28 +329,54 @@ def load_source(source, out_dir, repo_root=".", fetcher=fetch_remote):
         "root_files": agent_files,
         "content_hash": content_hash(digests),
     }
-    if source.get("skill"):
-        entry["skill"] = source["skill"]
+    if source.get("declared_by"):
+        # Provenance: who declared this source (a config, or a source
+        # skill). Informational — the loader treats declarations alike.
+        entry["declared_by"] = source["declared_by"]
     return entry
 
 
-def load(config_path, out_dir, repo_root=".", fetcher=fetch_remote, schema_path=None,
-         skills_root=None):
-    """Validate the configuration and snapshot every declared source.
+def load_declarations(declarations, out_dir, repo_root=".", fetcher=fetch_remote,
+                      group=None, repository_data=None, jira=None,
+                      config_digest=None):
+    """Pin and snapshot already-declared sources; write the manifest.
 
-    Returns the manifest dict (also written to `<out_dir>/manifest.json`).
+    The generic entry point for programmatic use: the caller supplies
+    validated source declarations (this function trusts their shape) and
+    the manifest's group/repository_data/jira sections. `load()` is the
+    config-file path over this.
     """
-    config, raw = read_config(config_path, schema_path, skills_root)
     out_dir = Path(out_dir)
     if out_dir.exists() and any(out_dir.iterdir()):
         raise SourceConfigError(f"output directory is not empty: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    declarations = _resolved_declarations(config, skills_root)
     sources = [load_source(d, out_dir, repo_root, fetcher)
                for d in declarations]
+    manifest = {
+        "version": 1,
+        "group": group,
+        "config_digest": config_digest,
+        "repository_data": repository_data,
+        "jira": jira,
+        "sources": sources,
+    }
+    (out_dir / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest
 
+
+def load(config_path, out_dir, repo_root=".", fetcher=fetch_remote, schema_path=None):
+    """Validate the configuration and snapshot every declared source.
+
+    Returns the manifest dict (also written to `<out_dir>/manifest.json`).
+    """
+    config, raw = read_config(config_path, schema_path)
     data = config["repository_data"]
+    return load_declarations(
+        config["sources"], out_dir, repo_root=repo_root, fetcher=fetcher,
+        group=config["group"],
+        repository_data={**data, "path": canonical_path(data["path"])},
+        jira=config.get("jira"),
+        config_digest=hashlib.sha256(raw).hexdigest())
     manifest = {
         "version": 1,
         "group": config["group"],
@@ -423,31 +391,56 @@ def load(config_path, out_dir, repo_root=".", fetcher=fetch_remote, schema_path=
     return manifest
 
 
-def load_skill(skill_name, out_dir, repo_root=".", fetcher=fetch_remote,
-               skills_root=None):
-    """Load one source skill's declared source into a fresh out directory.
+def read_skill_declaration(skill_md_path):
+    """The `source` declaration from a SKILL.md frontmatter.
 
-    Standalone entry point — a consumer pre-loading a single source. The
-    resolver's own path is `load()` with a config that references skills;
-    this writes a single-source manifest.
+    Generic helper: the caller names the file — this function knows
+    nothing about where skills live. Validates the declaration against
+    the loader contract (url, ref, paths).
     """
-    decl = _read_skill_declaration(
-        skill_name, skills_root or _default_skills_root())
-    out_dir = Path(out_dir)
-    if out_dir.exists() and any(out_dir.iterdir()):
-        raise SourceConfigError(f"output directory is not empty: {out_dir}")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    entry = load_source(decl, out_dir, repo_root, fetcher)
-    manifest = {
-        "version": 1,
-        "group": None,
-        "config_digest": None,
-        "repository_data": None,
-        "jira": None,
-        "sources": [entry],
-    }
-    (out_dir / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n")
-    return manifest
+    skill_md_path = Path(skill_md_path)
+    try:
+        text = skill_md_path.read_text()
+    except OSError as e:
+        raise SourceConfigError(
+            f"cannot read {skill_md_path}: {e.strerror}") from e
+    match = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    if not match:
+        raise SourceConfigError(f"{skill_md_path} has no frontmatter")
+    try:
+        front = yaml.safe_load(match.group(1))
+    except yaml.YAMLError as e:
+        raise SourceConfigError(
+            f"{skill_md_path} has invalid frontmatter: {e}") from e
+    decl = front.get("source") if isinstance(front, dict) else None
+    if not isinstance(decl, dict):
+        raise SourceConfigError(f"{skill_md_path} declares no 'source' block")
+    missing = {"id", "url", "ref", "paths", "role"} - decl.keys()
+    if missing:
+        raise SourceConfigError(
+            f"{skill_md_path} source declaration is missing: "
+            f"{', '.join(sorted(missing))}")
+    check_url(decl["url"])
+    if decl["url"] == SELF and decl["ref"] != SELF_REF:
+        raise SourceConfigError(
+            f"{skill_md_path}: a 'self' source is pinned to {SELF_REF}, "
+            f"got ref '{decl['ref']}'")
+    decl["paths"] = [canonical_path(p) for p in decl["paths"]]
+    return decl
+
+
+def load_skill_manifest(skill_md_path, out_dir, repo_root=".",
+                        fetcher=fetch_remote):
+    """Load the source declared by a skill's SKILL.md frontmatter.
+
+    A thin, generic helper for source-skill wrappers: reads the
+    declaration and loads that one source. The loader knows nothing
+    about where skills live — the caller names the file.
+    """
+    decl = read_skill_declaration(skill_md_path)
+    decl["declared_by"] = Path(skill_md_path).parent.name
+    return load_declarations([decl], out_dir, repo_root=repo_root,
+                             fetcher=fetcher)
 
 
 def read_manifest(path):
@@ -478,24 +471,12 @@ def main(argv=None):
     p_load.add_argument("--config", required=True)
     p_load.add_argument("--out", required=True)
     p_load.add_argument("--repo-root", default=".")
-    p_skill = sub.add_parser(
-        "load-skill", help="load one source skill's declared source")
-    p_skill.add_argument("skill", help="the source skill's name")
-    p_skill.add_argument("--out", required=True)
-    p_skill.add_argument("--repo-root", default=".")
     args = parser.parse_args(argv)
 
     try:
         if args.command == "validate":
             read_config(args.config)
             print(f"OK: {args.config} is valid")
-        elif args.command == "load-skill":
-            manifest = load_skill(args.skill, args.out,
-                                  repo_root=args.repo_root)
-            for s in manifest["sources"]:
-                print(f"{s['id']}: {s['url']} {s['ref']} -> {s['sha']} "
-                      f"({s['files']} files)", file=sys.stderr)
-            print(Path(args.out) / MANIFEST_NAME)
         else:
             manifest = load(args.config, args.out, repo_root=args.repo_root)
             for s in manifest["sources"]:

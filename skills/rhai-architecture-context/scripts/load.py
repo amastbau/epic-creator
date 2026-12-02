@@ -5,15 +5,16 @@ Usage:
     python3 skills/rhai-architecture-context/scripts/load.py --out <dir> [--repo-root .]
 
 The loading rules live in the repository-resolution skill's sources.py —
-one implementation, same rules for every source, however declared.
+one implementation, same rules for every source, however declared. This
+wrapper only names its own SKILL.md.
 """
 import argparse
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]
-                       / "repository-resolution" / "scripts"))
-from sources import load_skill  # noqa: E402
+SKILL_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SKILL_DIR.parent / "repository-resolution" / "scripts"))
+from sources import load_skill_manifest  # noqa: E402
 
 
 def main(argv=None):
@@ -22,8 +23,8 @@ def main(argv=None):
     parser.add_argument("--repo-root", default=".")
     args = parser.parse_args(argv)
     try:
-        load_skill("rhai-architecture-context", args.out,
-                   repo_root=args.repo_root)
+        load_skill_manifest(SKILL_DIR / "SKILL.md", args.out,
+                            repo_root=args.repo_root)
     except Exception as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1

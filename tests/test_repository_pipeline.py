@@ -338,6 +338,8 @@ class TestEnsureSources:
         calls = []
         monkeypatch.setattr(repository_resolution, "load_sources",
                             lambda c, o: calls.append(o) or f"{o}/manifest.json")
+        with open("resolver.yaml", "w") as f:  # read for skill expansion
+            f.write("version: 1\n")
         repository_resolution.ensure_sources("resolver.yaml", "nowhere")
         assert calls == ["nowhere"]
 
@@ -397,13 +399,24 @@ class TestHarnessWiring:
         assert match, "fetch-architecture-context.sh must pin " \
                       "ARCHITECTURE_VERSION"
         import sources
-        with open(os.path.join(self.ROOT, "config/resolver.yaml")) as f:
-            config = yaml.safe_load(f)
-        declarations = sources._resolved_declarations(config)
-        source = next(d for d in declarations if d["id"] == "architecture")
-        assert f"architecture/{match.group(1)}/" in source["paths"], \
+        decl = sources.read_skill_declaration(
+            os.path.join(self.ROOT, "skills/rhai-architecture-context/SKILL.md"))
+        assert f"architecture/{match.group(1)}" in decl["paths"], \
             "fetch-architecture-context.sh and the resolver's architecture " \
             "source skill pin different architecture versions"
+
+    def test_glue_expands_source_skill_references(self, workdir):
+        """Skill references in resolver.yaml are a consumer concern: the
+        glue expands them to inline declarations before the generic
+        resolver skill sees the config."""
+        expanded = repository_resolution.expanded_config_path(
+            os.path.join(self.ROOT, "config/resolver.yaml"))
+        with open(expanded) as f:
+            config = yaml.safe_load(f)
+        assert [d["declared_by"] for d in config["sources"]] == \
+            ["rhai-architecture-context", "rhai-component-mapping"]
+        assert [d["id"] for d in config["sources"]] == \
+            ["architecture", "mapping"]
 
     def test_sandbox_receives_flag_through_env_file(self):
         with open(os.path.join(self.ROOT, ".fullsend/epic-creator/epic-creator.yaml")) as f:
