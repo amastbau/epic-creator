@@ -11,6 +11,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "skills" / "repository-resolution" / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
+import sources  # noqa: E402
 import verify  # noqa: E402
 from test_resolution_lookup import _snapshot  # noqa: E402
 from test_resolution_verify import DASHBOARD_DOC, DASHBOARD_TEXT  # noqa: E402
@@ -27,7 +28,9 @@ class TestShippedMapping:
 
     def test_is_declared_as_mapping_source(self):
         config = yaml.safe_load((ROOT / "config" / "resolver.yaml").read_text())
-        [mapping] = [s for s in config["sources"] if s["role"] == "mapping"]
+        declarations = sources._resolved_declarations(config)
+        [mapping] = [d for d in declarations if d["role"] == "mapping"]
+        assert mapping["skill"] == "rhai-component-mapping"
         assert mapping["url"] == "self" and mapping["ref"] == "HEAD"
         assert mapping["paths"] == ["config/rhai/component-repositories.yaml"]
 

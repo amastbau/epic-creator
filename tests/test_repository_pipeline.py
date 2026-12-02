@@ -396,12 +396,14 @@ class TestHarnessWiring:
         match = re.search(r'^ARCHITECTURE_VERSION="(\S+)"', script, re.M)
         assert match, "fetch-architecture-context.sh must pin " \
                       "ARCHITECTURE_VERSION"
+        import sources
         with open(os.path.join(self.ROOT, "config/resolver.yaml")) as f:
             config = yaml.safe_load(f)
-        source = next(s for s in config["sources"] if s["id"] == "architecture")
+        declarations = sources._resolved_declarations(config)
+        source = next(d for d in declarations if d["id"] == "architecture")
         assert f"architecture/{match.group(1)}/" in source["paths"], \
-            "fetch-architecture-context.sh and config/resolver.yaml pin " \
-            "different architecture versions"
+            "fetch-architecture-context.sh and the resolver's architecture " \
+            "source skill pin different architecture versions"
 
     def test_sandbox_receives_flag_through_env_file(self):
         with open(os.path.join(self.ROOT, ".fullsend/epic-creator/epic-creator.yaml")) as f:

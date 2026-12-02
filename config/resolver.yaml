@@ -12,32 +12,13 @@ version: 1
 # The configuration group this file declares.
 group: rhai
 
-# Declared sources. The loader fetches each one, resolves `ref` to a commit
-# SHA, snapshots the declared `paths`, and records a content hash.
-# `url` is credential-free HTTPS or `self` (this repository at its HEAD).
+# Declared sources. Each entry references a source skill under skills/:
+# its SKILL.md frontmatter carries the declaration (url, ref, paths,
+# role) and its prose describes how to read the source. Sources may also
+# be declared inline — same rules, same loader, however declared.
 sources:
-  - id: architecture
-    url: https://github.com/opendatahub-io/architecture-context
-    # The product version is pinned by the declared paths; the content
-    # tracks the branch head, so upstream fixes to the pinned version's
-    # docs are picked up on the next load. Each load records the commit it
-    # resolved to in the manifest, so a run's evidence is attributable
-    # either way, and a moved mapping key fails loudly at load instead of
-    # silently mis-resolving.
-    ref: main
-    paths:
-      - architecture/rhoai-3.6/
-      - overlays/
-    role: architecture
-
-  # Jira component -> repository keys (Phase 1 hints), kept in this
-  # repository and pinned to its HEAD.
-  - id: mapping
-    url: self
-    ref: HEAD
-    paths:
-      - config/rhai/component-repositories.yaml
-    role: mapping
+  - skill: rhai-architecture-context
+  - skill: rhai-component-mapping
 
 # Where repository keys resolve to namespace path and name.
 repository_data:

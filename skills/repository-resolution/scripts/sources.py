@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import posixpath
+import re
 import subprocess
 import sys
 import tempfile
@@ -60,7 +61,7 @@ class SourceFetchError(SourceError):
 
 # --- configuration -----------------------------------------------------------
 
-def read_config(config_path, schema_path=None):
+def read_config(config_path, schema_path=None, skills_root=None):
     """Read and validate the configuration. Returns (config, raw_bytes)."""
     config_path = Path(config_path)
     try:
@@ -71,7 +72,8 @@ def read_config(config_path, schema_path=None):
         config = yaml.safe_load(raw)
     except yaml.YAMLError as e:
         raise SourceConfigError(f"{config_path} is not valid YAML: {e}") from e
-    validate_config(config, schema_path or _default_schema(config_path))
+    validate_config(config, schema_path or _default_schema(config_path),
+                    skills_root)
     return config, raw
 
 
@@ -92,7 +94,7 @@ def _default_schema(config_path):
         "resolver.schema.json"
 
 
-def validate_config(config, schema_path):
+def validate_config(config, schema_path, skills_root=None):
     try:
         import jsonschema
     except ImportError as e:
@@ -111,14 +113,17 @@ def validate_config(config, schema_path):
             for e in errors)
         raise SourceConfigError(f"resolver configuration is invalid: {details}")
 
-    # Rules a JSON Schema cannot express.
-    ids = [s["id"] for s in config["sources"]]
+    # Rules a JSON Schema cannot express, run against the resolved
+    # declarations — a source may be declared inline or by source skill.
+    declarations = _resolved_declarations(config, skills_root)
+
+    ids = [s["id"] for s in declarations]
     duplicates = sorted({i for i in ids if ids.count(i) > 1})
     if duplicates:
         raise SourceConfigError(f"duplicate source ids: {', '.join(duplicates)}")
 
     for role, (low, high) in ROLE_LIMITS.items():
-        count = sum(1 for s in config["sources"] if s["role"] == role)
+        count = sum(1 for s in declarations if s["role"] == role)
         if not low <= count <= high:
             expected = str(low) if low == high else f"{low} to {high}"
             raise SourceConfigError(
@@ -129,7 +134,7 @@ def validate_config(config, schema_path):
         raise SourceConfigError(
             f"repository_data.source '{data_source}' is not a declared source")
 
-    for source in config["sources"]:
+    for source in declarations:
         check_url(source["url"])
         if source["url"] == SELF and source["ref"] != SELF_REF:
             raise SourceConfigError(
@@ -277,68 +282,131 @@ def content_hash(digests):
 
 # --- load --------------------------------------------------------------------
 
-def load(config_path, out_dir, repo_root=".", fetcher=fetch_remote, schema_path=None):
+def _default_skills_root():
+    # skills/repository-resolution/scripts/sources.py -> skills/
+    return Path(__file__).resolve().parents[2]
+
+
+def _read_skill_declaration(skill_name, skills_root):
+    """The `source` declaration from a source skill's SKILL.md frontmatter.
+
+    A source skill packages the contract for one source: the declaration
+    (frontmatter) plus the description of how to read it (prose). The
+    loading rules stay here — one implementation, same rules for every
+    source, however declared.
+    """
+    skill_md = Path(skills_root) / skill_name / "SKILL.md"
+    try:
+        text = skill_md.read_text()
+    except OSError as e:
+        raise SourceConfigError(
+            f"source skill '{skill_name}' not found: {skill_md}: "
+            f"{e.strerror}") from e
+    match = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    if not match:
+        raise SourceConfigError(f"{skill_md} has no frontmatter")
+    try:
+        front = yaml.safe_load(match.group(1))
+    except yaml.YAMLError as e:
+        raise SourceConfigError(f"{skill_md} has invalid frontmatter: {e}") from e
+    decl = front.get("source") if isinstance(front, dict) else None
+    if not isinstance(decl, dict):
+        raise SourceConfigError(f"{skill_md} declares no 'source' block")
+    missing = {"id", "url", "ref", "paths", "role"} - decl.keys()
+    if missing:
+        raise SourceConfigError(
+            f"{skill_md} source declaration is missing: {', '.join(sorted(missing))}")
+    decl = {**decl, "skill": skill_name}
+    check_url(decl["url"])
+    if decl["url"] == SELF and decl["ref"] != SELF_REF:
+        raise SourceConfigError(
+            f"source skill '{skill_name}': a 'self' source is pinned to "
+            f"{SELF_REF}, got ref '{decl['ref']}'")
+    for path in decl["paths"]:
+        canonical_path(path)
+    return decl
+
+
+def _resolved_declarations(config, skills_root=None):
+    """The config's source declarations, with skill references resolved."""
+    skills_root = skills_root or _default_skills_root()
+    return [
+        _read_skill_declaration(s["skill"], skills_root) if "skill" in s else s
+        for s in config["sources"]
+    ]
+
+
+def load_source(source, out_dir, repo_root=".", fetcher=fetch_remote):
+    """Pin and snapshot one declared source. Returns its manifest entry."""
+    paths = [canonical_path(p) for p in source["paths"]]
+    agent_files = []
+    with tempfile.TemporaryDirectory(prefix="resolver-source-") as tmp:
+        if source["url"] == SELF:
+            git_dir, sha = resolve_self(repo_root)
+        else:
+            git_dir, sha = fetcher(source["url"], source["ref"], paths,
+                                   Path(tmp) / "repo")
+        if len(sha) != _FULL_SHA_LEN:
+            raise SourceFetchError(
+                f"source '{source['id']}' did not resolve to a full commit SHA")
+        digests = snapshot(git_dir, sha, paths, Path(out_dir) / source["id"])
+        # A declared source is a repository; its root comes with it.
+        # Root-level regular files are copied at the pinned SHA so the
+        # resolver can find the repo's own agent/usage guidance —
+        # wherever that repo keeps it, by whatever name. The loader
+        # recognizes nothing: which file is guidance is the reader's
+        # judgment, and root files are not part of the declared paths,
+        # so they are reading guidance, never citable evidence.
+        if source["url"] != SELF:
+            root = _git(["ls-tree", "--full-tree", sha], cwd=git_dir)
+            if root.returncode != 0:
+                raise SourceFetchError(f"listing root of source "
+                                       f"'{source['id']}' failed")
+            for entry in root.stdout.decode("utf-8").splitlines():
+                meta, rel = (entry.split("\t", 1) + [""])[:2]
+                parts = meta.split()
+                if len(parts) < 3 or parts[1] != "blob" or "/" in rel:
+                    continue
+                if parts[0] not in ("100644", "100755"):
+                    continue
+                blob = _git(["cat-file", "blob", parts[2]], cwd=git_dir)
+                if blob.returncode != 0:
+                    raise SourceFetchError(f"reading root file {rel} failed")
+                (Path(out_dir) / source["id"] / rel).write_bytes(blob.stdout)
+                agent_files.append(rel)
+            agent_files.sort()
+    entry = {
+        "id": source["id"],
+        "role": source["role"],
+        "url": source["url"],
+        "ref": source["ref"],
+        "sha": sha,
+        "paths": paths,
+        "snapshot": source["id"],
+        "files": len(digests),
+        "root_files": agent_files,
+        "content_hash": content_hash(digests),
+    }
+    if source.get("skill"):
+        entry["skill"] = source["skill"]
+    return entry
+
+
+def load(config_path, out_dir, repo_root=".", fetcher=fetch_remote, schema_path=None,
+         skills_root=None):
     """Validate the configuration and snapshot every declared source.
 
     Returns the manifest dict (also written to `<out_dir>/manifest.json`).
     """
-    config, raw = read_config(config_path, schema_path)
+    config, raw = read_config(config_path, schema_path, skills_root)
     out_dir = Path(out_dir)
     if out_dir.exists() and any(out_dir.iterdir()):
         raise SourceConfigError(f"output directory is not empty: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    sources = []
-    for source in config["sources"]:
-        paths = [canonical_path(p) for p in source["paths"]]
-        agent_files = []
-        with tempfile.TemporaryDirectory(prefix="resolver-source-") as tmp:
-            if source["url"] == SELF:
-                git_dir, sha = resolve_self(repo_root)
-            else:
-                git_dir, sha = fetcher(source["url"], source["ref"], paths,
-                                       Path(tmp) / "repo")
-            if len(sha) != _FULL_SHA_LEN:
-                raise SourceFetchError(
-                    f"source '{source['id']}' did not resolve to a full commit SHA")
-            digests = snapshot(git_dir, sha, paths, out_dir / source["id"])
-            # A declared source is a repository; its root comes with it.
-            # Root-level regular files are copied at the pinned SHA so the
-            # resolver can find the repo's own agent/usage guidance —
-            # wherever that repo keeps it, by whatever name. The loader
-            # recognizes nothing: which file is guidance is the reader's
-            # judgment, and root files are not part of the declared paths,
-            # so they are reading guidance, never citable evidence.
-            if source["url"] != SELF:
-                root = _git(["ls-tree", "--full-tree", sha], cwd=git_dir)
-                if root.returncode != 0:
-                    raise SourceFetchError(f"listing root of source "
-                                           f"'{source['id']}' failed")
-                for entry in root.stdout.decode("utf-8").splitlines():
-                    meta, rel = (entry.split("\t", 1) + [""])[:2]
-                    parts = meta.split()
-                    if len(parts) < 3 or parts[1] != "blob" or "/" in rel:
-                        continue
-                    if parts[0] not in ("100644", "100755"):
-                        continue
-                    blob = _git(["cat-file", "blob", parts[2]], cwd=git_dir)
-                    if blob.returncode != 0:
-                        raise SourceFetchError(f"reading root file {rel} failed")
-                    (out_dir / source["id"] / rel).write_bytes(blob.stdout)
-                    agent_files.append(rel)
-                agent_files.sort()
-        sources.append({
-            "id": source["id"],
-            "role": source["role"],
-            "url": source["url"],
-            "ref": source["ref"],
-            "sha": sha,
-            "paths": paths,
-            "snapshot": source["id"],
-            "files": len(digests),
-            "root_files": agent_files,
-            "content_hash": content_hash(digests),
-        })
+    declarations = _resolved_declarations(config, skills_root)
+    sources = [load_source(d, out_dir, repo_root, fetcher)
+               for d in declarations]
 
     data = config["repository_data"]
     manifest = {
@@ -350,6 +418,33 @@ def load(config_path, out_dir, repo_root=".", fetcher=fetch_remote, schema_path=
         # none — the skill itself does not read this section.
         "jira": config.get("jira"),
         "sources": sources,
+    }
+    (out_dir / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest
+
+
+def load_skill(skill_name, out_dir, repo_root=".", fetcher=fetch_remote,
+               skills_root=None):
+    """Load one source skill's declared source into a fresh out directory.
+
+    Standalone entry point — a consumer pre-loading a single source. The
+    resolver's own path is `load()` with a config that references skills;
+    this writes a single-source manifest.
+    """
+    decl = _read_skill_declaration(
+        skill_name, skills_root or _default_skills_root())
+    out_dir = Path(out_dir)
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise SourceConfigError(f"output directory is not empty: {out_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    entry = load_source(decl, out_dir, repo_root, fetcher)
+    manifest = {
+        "version": 1,
+        "group": None,
+        "config_digest": None,
+        "repository_data": None,
+        "jira": None,
+        "sources": [entry],
     }
     (out_dir / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
@@ -383,12 +478,24 @@ def main(argv=None):
     p_load.add_argument("--config", required=True)
     p_load.add_argument("--out", required=True)
     p_load.add_argument("--repo-root", default=".")
+    p_skill = sub.add_parser(
+        "load-skill", help="load one source skill's declared source")
+    p_skill.add_argument("skill", help="the source skill's name")
+    p_skill.add_argument("--out", required=True)
+    p_skill.add_argument("--repo-root", default=".")
     args = parser.parse_args(argv)
 
     try:
         if args.command == "validate":
             read_config(args.config)
             print(f"OK: {args.config} is valid")
+        elif args.command == "load-skill":
+            manifest = load_skill(args.skill, args.out,
+                                  repo_root=args.repo_root)
+            for s in manifest["sources"]:
+                print(f"{s['id']}: {s['url']} {s['ref']} -> {s['sha']} "
+                      f"({s['files']} files)", file=sys.stderr)
+            print(Path(args.out) / MANIFEST_NAME)
         else:
             manifest = load(args.config, args.out, repo_root=args.repo_root)
             for s in manifest["sources"]:

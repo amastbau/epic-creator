@@ -327,3 +327,73 @@ class TestCli:
         assert sources.main(["validate", "--config",
                              str(ROOT / "config" / "resolver.yaml")]) == 0
         assert "is valid" in capsys.readouterr().out
+
+
+class TestSourceSkills:
+    """Sources declared by skill: SKILL.md frontmatter + prose, same
+    loading rules as inline declarations."""
+
+    def _skills_root(self, tmp_path, name="test-source", decl=None,
+                     front=None):
+        root = tmp_path / "skills"
+        skill = root / name
+        (skill / "scripts").mkdir(parents=True)
+        decl = decl or {
+            "id": "architecture", "url": ARCH_URL, "ref": "main",
+            "paths": ["architecture/v1/"], "role": "architecture",
+        }
+        frontmatter = front if front is not None else {
+            "name": name, "description": "a test source skill",
+            "source": decl,
+        }
+        (skill / "SKILL.md").write_text(
+            "---\n" + yaml.safe_dump(frontmatter) + "---\n# test skill\n")
+        return root
+
+    def _skill_config(self):
+        return {"version": 1, "group": "test",
+                "sources": [{"skill": "test-source"}],
+                "repository_data": {"source": "architecture",
+                                    "path": "architecture/v1/component-map.json",
+                                    "host": "github.com"}}
+
+    def test_config_references_a_skill(self, tmp_path, arch_repo):
+        skills_root = self._skills_root(tmp_path)
+        fetcher = _local_fetcher({ARCH_URL: arch_repo})
+        manifest = sources.load(_write_config(tmp_path, self._skill_config()),
+                                tmp_path / "out", fetcher=fetcher,
+                                schema_path=SCHEMA, skills_root=skills_root)
+        [entry] = manifest["sources"]
+        assert entry["id"] == "architecture"
+        assert entry["skill"] == "test-source"
+        assert entry["files"] == 2
+
+    def test_missing_skill_is_config_error(self, tmp_path):
+        with pytest.raises(SourceConfigError, match="not found"):
+            sources.validate_config(self._skill_config(), SCHEMA,
+                                    skills_root=tmp_path / "skills")
+
+    def test_skill_without_source_block_is_config_error(self, tmp_path):
+        skills_root = self._skills_root(tmp_path, front={"name": "test-source",
+                                                         "description": "no decl"})
+        with pytest.raises(SourceConfigError, match="declares no 'source'"):
+            sources.validate_config(self._skill_config(), SCHEMA,
+                                    skills_root=skills_root)
+
+    def test_load_skill_standalone(self, tmp_path, arch_repo):
+        skills_root = self._skills_root(tmp_path)
+        fetcher = _local_fetcher({ARCH_URL: arch_repo})
+        manifest = sources.load_skill("test-source", tmp_path / "out",
+                                      fetcher=fetcher, skills_root=skills_root)
+        [entry] = manifest["sources"]
+        assert entry["skill"] == "test-source"
+        assert manifest["repository_data"] is None
+        assert (tmp_path / "out" / "manifest.json").exists()
+
+    def test_real_config_resolves_its_source_skills(self):
+        config, _ = sources.read_config(ROOT / "config" / "resolver.yaml")
+        assert config["sources"] == [{"skill": "rhai-architecture-context"},
+                                     {"skill": "rhai-component-mapping"}]
+        declarations = sources._resolved_declarations(config)
+        assert [d["id"] for d in declarations] == ["architecture", "mapping"]
+        assert all(d.get("skill") for d in declarations)

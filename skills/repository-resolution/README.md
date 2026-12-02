@@ -45,6 +45,22 @@ repository_data:
                                 # the product-fork level
 ```
 
+**Source skills.** A source may also be declared by referencing a source
+skill — a skill whose SKILL.md frontmatter carries the declaration and
+whose prose describes how to read the source:
+
+```yaml
+sources:
+  - skill: rhai-architecture-context
+```
+
+Same rules, same loader, however declared: the skill's `source:` block is
+resolved exactly like an inline one, and the manifest records which skill
+declared it. This repo ships two — `skills/rhai-architecture-context/`
+(the pinned architecture context) and `skills/rhai-component-mapping/`
+(the Jira component → repository-key hints). Each also carries a
+standalone `scripts/load.py` for pre-loading its source alone.
+
 **2. Load sources** wherever you have network access (host, CI). This is the
 only step that touches the network, and it is deterministic — no model:
 
