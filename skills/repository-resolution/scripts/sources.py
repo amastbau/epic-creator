@@ -279,9 +279,13 @@ def content_hash(digests):
 # --- load --------------------------------------------------------------------
 
 def load_source(source, out_dir, repo_root=".", fetcher=fetch_remote):
-    """Pin and snapshot one declared source. Returns its manifest entry."""
+    """Pin and snapshot one declared source. Returns its manifest entry.
+
+    Only the declared paths are snapshotted. How to read the source is
+    the source skill's job (`SOURCE_SKILL`), not the loader's: the loader
+    copies data, the skill carries the instructions.
+    """
     paths = [canonical_path(p) for p in source["paths"]]
-    agent_files = []
     with tempfile.TemporaryDirectory(prefix="resolver-source-") as tmp:
         if source["url"] == SELF:
             git_dir, sha = resolve_self(repo_root)
@@ -292,31 +296,6 @@ def load_source(source, out_dir, repo_root=".", fetcher=fetch_remote):
             raise SourceFetchError(
                 f"source '{source['id']}' did not resolve to a full commit SHA")
         digests = snapshot(git_dir, sha, paths, Path(out_dir) / source["id"])
-        # A declared source is a repository; its root comes with it.
-        # Root-level regular files are copied at the pinned SHA so the
-        # resolver can find the repo's own agent/usage guidance —
-        # wherever that repo keeps it, by whatever name. The loader
-        # recognizes nothing: which file is guidance is the reader's
-        # judgment, and root files are not part of the declared paths,
-        # so they are reading guidance, never citable evidence.
-        if source["url"] != SELF:
-            root = _git(["ls-tree", "--full-tree", sha], cwd=git_dir)
-            if root.returncode != 0:
-                raise SourceFetchError(f"listing root of source "
-                                       f"'{source['id']}' failed")
-            for entry in root.stdout.decode("utf-8").splitlines():
-                meta, rel = (entry.split("\t", 1) + [""])[:2]
-                parts = meta.split()
-                if len(parts) < 3 or parts[1] != "blob" or "/" in rel:
-                    continue
-                if parts[0] not in ("100644", "100755"):
-                    continue
-                blob = _git(["cat-file", "blob", parts[2]], cwd=git_dir)
-                if blob.returncode != 0:
-                    raise SourceFetchError(f"reading root file {rel} failed")
-                (Path(out_dir) / source["id"] / rel).write_bytes(blob.stdout)
-                agent_files.append(rel)
-            agent_files.sort()
     entry = {
         "id": source["id"],
         "role": source["role"],
@@ -326,7 +305,6 @@ def load_source(source, out_dir, repo_root=".", fetcher=fetch_remote):
         "paths": paths,
         "snapshot": source["id"],
         "files": len(digests),
-        "root_files": agent_files,
         "content_hash": content_hash(digests),
     }
     if source.get("declared_by"):
@@ -429,13 +407,13 @@ def read_skill_declaration(skill_md_path):
     return decl
 
 
-def load_skill_manifest(skill_md_path, out_dir, repo_root=".",
-                        fetcher=fetch_remote):
-    """Load the source declared by a skill's SKILL.md frontmatter.
+def load_declared_source(skill_md_path, out_dir, repo_root=".",
+                         fetcher=fetch_remote):
+    """Load the source declared in a skill's SKILL.md frontmatter.
 
-    A thin, generic helper for source-skill wrappers: reads the
-    declaration and loads that one source. The loader knows nothing
-    about where skills live — the caller names the file.
+    A thin, generic helper: reads the declaration from the named file
+    and loads that one source. The loader knows nothing about where
+    skills live — the caller names the file.
     """
     decl = read_skill_declaration(skill_md_path)
     decl["declared_by"] = Path(skill_md_path).parent.name
@@ -471,12 +449,24 @@ def main(argv=None):
     p_load.add_argument("--config", required=True)
     p_load.add_argument("--out", required=True)
     p_load.add_argument("--repo-root", default=".")
+    p_declared = sub.add_parser(
+        "load-declared", help="load the source declared in a skill's SKILL.md")
+    p_declared.add_argument("skill_md", help="path to the SKILL.md")
+    p_declared.add_argument("--out", required=True)
+    p_declared.add_argument("--repo-root", default=".")
     args = parser.parse_args(argv)
 
     try:
         if args.command == "validate":
             read_config(args.config)
             print(f"OK: {args.config} is valid")
+        elif args.command == "load-declared":
+            manifest = load_declared_source(args.skill_md, args.out,
+                                            repo_root=args.repo_root)
+            for s in manifest["sources"]:
+                print(f"{s['id']}: {s['url']} {s['ref']} -> {s['sha']} "
+                      f"({s['files']} files)", file=sys.stderr)
+            print(Path(args.out) / MANIFEST_NAME)
         else:
             manifest = load(args.config, args.out, repo_root=args.repo_root)
             for s in manifest["sources"]:

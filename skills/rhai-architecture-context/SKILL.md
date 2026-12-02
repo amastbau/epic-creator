@@ -33,9 +33,6 @@ that the resolver cites as evidence. Nothing else justifies an assignment.
 - Each entry's `lineage` is the fork chain, origin first. The resolver
   publishes the **contribution** level (the `opendatahub-io` entry when
   one exists, otherwise the origin), never the product fork.
-- The source's own root files (`AGENT_USAGE.md`, `INDEX.md`) come along
-  with the snapshot as reading guidance; this skill's description
-  supersedes them where they disagree.
 
 ## Loading
 

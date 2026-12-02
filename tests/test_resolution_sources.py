@@ -226,7 +226,9 @@ class TestLoad:
                                 fetcher=fetcher, schema_path=SCHEMA)
         assert manifest["jira"] is None
 
-    def test_agent_files_are_copied_and_recorded(self, tmp_path, arch_repo):
+    def test_root_files_are_not_copied(self, tmp_path, arch_repo):
+        """Only the declared paths are snapshotted; reading guidance is the
+        source skill's job, not the loader's."""
         (arch_repo / "AGENTS.md").write_text("# Agents\n")
         (arch_repo / "AGENT_USAGE.md").write_text("# Usage\n")
         _git(arch_repo, "add", "-A")
@@ -236,30 +238,9 @@ class TestLoad:
         manifest = sources.load(_write_config(tmp_path, _config()), out,
                                 fetcher=fetcher, schema_path=SCHEMA)
         entry = manifest["sources"][0]
-        assert "AGENTS.md" in entry["root_files"]
-        assert "AGENT_USAGE.md" in entry["root_files"]
-        assert (out / "architecture/AGENT_USAGE.md").read_text() == "# Usage\n"
-        # guidance files are not part of the content hash (not evidence)
+        assert "root_files" not in entry
+        assert not (out / "architecture/AGENT_USAGE.md").exists()
         assert entry["files"] == 2
-
-    def test_agent_files_absent_is_an_empty_list(self, tmp_path, arch_repo):
-        fetcher = _local_fetcher({ARCH_URL: arch_repo})
-        manifest = sources.load(_write_config(tmp_path, _config()), tmp_path / "out",
-                                fetcher=fetcher, schema_path=SCHEMA)
-        assert "AGENTS.md" not in manifest["sources"][0]["root_files"]
-
-    def test_self_source_has_no_agent_files(self, tmp_path, arch_repo):
-        consumer = _make_repo(tmp_path / "consumer",
-                              {"config/mapping.yaml": "committed: true\n"})
-        config = _config()
-        config["sources"].append({"id": "mapping", "url": "self", "ref": "HEAD",
-                                  "paths": ["config/mapping.yaml"], "role": "mapping"})
-        manifest = sources.load(_write_config(tmp_path, config), tmp_path / "out",
-                                repo_root=consumer,
-                                fetcher=_local_fetcher({ARCH_URL: arch_repo}),
-                                schema_path=SCHEMA)
-        by_id = {s["id"]: s for s in manifest["sources"]}
-        assert by_id["mapping"]["root_files"] == []
 
     def test_content_hash_is_stable_and_content_sensitive(self, tmp_path, arch_repo):
         fetcher = _local_fetcher({ARCH_URL: arch_repo})
@@ -380,10 +361,10 @@ class TestSourceSkills:
         with pytest.raises(SourceConfigError, match="declares no 'source'"):
             sources.read_skill_declaration(skill_md)
 
-    def test_load_skill_manifest(self, tmp_path, arch_repo):
+    def test_load_declared_source(self, tmp_path, arch_repo):
         skill_md = self._skill_md(tmp_path)
         fetcher = _local_fetcher({ARCH_URL: arch_repo})
-        manifest = sources.load_skill_manifest(skill_md, tmp_path / "out",
+        manifest = sources.load_declared_source(skill_md, tmp_path / "out",
                                                fetcher=fetcher)
         [entry] = manifest["sources"]
         assert entry["id"] == "architecture"
