@@ -355,18 +355,6 @@ def load(config_path, out_dir, repo_root=".", fetcher=fetch_remote, schema_path=
         repository_data={**data, "path": canonical_path(data["path"])},
         jira=config.get("jira"),
         config_digest=hashlib.sha256(raw).hexdigest())
-    manifest = {
-        "version": 1,
-        "group": config["group"],
-        "config_digest": hashlib.sha256(raw).hexdigest(),
-        "repository_data": {**data, "path": canonical_path(data["path"])},
-        # Consumer (epic-creator) settings; absent when the consumer declares
-        # none — the skill itself does not read this section.
-        "jira": config.get("jira"),
-        "sources": sources,
-    }
-    (out_dir / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n")
-    return manifest
 
 
 def read_skill_declaration(skill_md_path):

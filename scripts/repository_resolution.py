@@ -380,7 +380,7 @@ def publication(frontmatter, manifest_path=None):
     try:
         details = resolve_details(manifest, root, candidates) if candidates else []
         candidate_lines = [f"- {d['url']} (key `{d['key']}`)" for d in details]
-    except Exception:
+    except (ResolutionError, SourceError, ValueError, OSError, KeyError):
         candidate_lines = [f"- `{c}`" for c in candidates]
     md = "\n".join([
         f"**{COMMENT_MARKER}**",

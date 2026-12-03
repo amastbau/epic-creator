@@ -84,6 +84,11 @@ SCHEMAS = {
             "type": "string",
             "required": True,
         },
+        "needs_component": {
+            "type": "bool",
+            "required": False,
+            "default": False,
+        },
         "team": {
             "type": "string",
             "required": True,

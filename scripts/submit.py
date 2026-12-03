@@ -211,10 +211,20 @@ def _build_plan(epics, valid_components):
         title = data["title"]
         priority = PRIORITY_MAP.get(data["priority"], "Major")
         raw_component = data.get("component", "")
+        needs_component = data.get("needs_component") is True
         # Only validate when the component cache is available (not None).
         # None means the cache file is missing — pass through the
         # frontmatter value rather than stripping valid components.
-        if valid_components is not None:
+        if (needs_component and valid_components is not None
+                and raw_component in valid_components):
+            component = raw_component
+            needs_component = False
+            print(f"  WARNING: {epic_id} has needs_component=true but "
+                  f"component {raw_component!r} is canonical — keeping "
+                  f"the component", file=sys.stderr)
+        elif needs_component:
+            component = None
+        elif valid_components is not None:
             component = validate_component(raw_component, valid_components)
         else:
             component = raw_component or None
@@ -233,7 +243,12 @@ def _build_plan(epics, valid_components):
         if ai_impl:
             labels.append(
                 f"epic-creator-ai-impl-{ai_impl.lower()}")
-        if valid_components is not None and not component:
+        if needs_component:
+            labels.append("epic-creator-needs-component")
+            print(f"  NOTE: {epic_id} flagged needs_component "
+                  f"({raw_component!r}) — component left unset for "
+                  f"human review", file=sys.stderr)
+        elif valid_components is not None and not component:
             labels.append("epic-creator-needs-component")
             print(f"  WARNING: {epic_id} component "
                   f"{raw_component!r} not in RHAI component list",
@@ -250,6 +265,7 @@ def _build_plan(epics, valid_components):
             "path": path,
             "body": body,
             "jira_key": jira_key,
+            "repository_resolution": data.get("repository_resolution"),
         })
 
     return plan
@@ -820,7 +836,7 @@ def main():
         repo_mode = repository_mode()
     except FlagError as e:
         print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(2)
 
     # Load canonical component list for validation
     valid_components = _load_valid_components()
